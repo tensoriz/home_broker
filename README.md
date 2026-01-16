@@ -1,46 +1,84 @@
-# Imersão Fullcycle 21 - Home broker
+# Home Broker - Distributed Trading Engine
 
-![Imersão Full Stack && Full Cycle](https://events-fullcycle.s3.amazonaws.com/events-fullcycle/static/site/img/grupo_4417.png)
+## 1. Visão Geral
+Este repositório contém uma implementação robusta de um **Home Broker**, focado na baixa latência e consistência eventual de um ecossistema de trading.
 
-Participe gratuitamente: https://imersao.fullcycle.com.br/
+### O Problema Real
+Sistemas de trading tradicionais falham ao usar abordagens puramente CRUD para o matching de ordens. A concorrência agressiva em um *Order Book* exige que o motor de execução seja isolado, performático e desacoplado da persistência lenta. Este projeto resolve isso através de um **Motor de Matching em Go** e uma arquitetura orientada a eventos com **Kafka**.
 
-## Requerimentos
+### Por que soluções ingênuas falham
+- **Bloqueio de DB**: Tentar dar match em ordens usando SQL `SELECT FOR UPDATE` escala mal e gera deadlocks.
+- **Acoplamento Síncrono**: APIs que esperam o matching acontecer para responder ao usuário frustram a experiência de trading em tempo real.
 
-Cada projeto tem seus próprios requerimentos, mas uma ferramenta é comum a todos: o Docker.
+---
 
-### Docker
+## 2. Decisões Arquiteturais
 
-Dependendo do seu sistema operacional, você tem 2 opções para instalar o Docker:
+- **Go para o Core**: Escolhido pela gestão de memória eficiente e concorrência nativa (goroutines) necessária para o motor de matching.
+- **Kafka como Backbone**: Garante que o sistema suporte picos de tráfego (backpressure) e permite que diferentes serviços (Matching, API, Notificações) evoluam de forma independente.
+- **NestJS + MongoDB**: Flexibilidade para o domínio de carteiras (wallets) e histórico de ordens, onde a estrutura de dados pode evoluir sem migrações complexas.
+- **Next.js (App Router)**: Interface reativa que consome eventos via WebSockets para feedback instantâneo ao trader.
 
-- [Docker Desktop] - Interface gráfica para gerenciar e usar o Docker.
-- [Docker Engine] - Apenas a engine do Docker, sem interface gráfica, chamado de Docker Nativo.
+### Trade-offs Explícitos
+- **Consistência Eventual**: O saldo do investidor é atualizado segundos após o match, priorizando a velocidade da execução da ordem no motor.
+- **In-Memory State**: O motor de matching mantém o estado em memória para performance extrema, assumindo o risco de reidratação via Kafka em caso de crash.
 
-Se você tem 8GB ou menos de memória RAM, recomendamos o uso do Docker Engine, pois a interface gráfica do Docker Desktop + a execução dos containers pode consumir praticamente a memória da máquina, caso contrário usar o Docker Desktop é mais prático.
+---
 
-Se você quiser saber mais detalhes sobre isto, veja nosso vídeo [https://www.youtube.com/watch?v=99dCerRKO6s](https://www.youtube.com/watch?v=99dCerRKO6s).
+## 3. Fluxo do Sistema
 
-Se você estiver no Windows, use o WSL 2. Veja nosso tutorial [https://github.com/codeedu/wsl2-docker-quickstart](https://github.com/codeedu/wsl2-docker-quickstart).
+1. **Intake**: O usuário envia uma ordem pelo Frontend -> NestJS API.
+2. **Buffering**: NestJS valida e publica no Kafka (Tópico `input`).
+3. **Execution**: O Motor em Go consome o evento, executa o matching lógico e publica o resultado no Kafka (Tópico `output`).
+4. **Finalization**: NestJS consome o resultado, executa transações atômicas no MongoDB (Wallet/Asset/Trade) e emite um evento via WebSocket.
+5. **Feedback**: O Frontend atualiza o gráfico e a carteira do usuário em tempo real.
 
-## Rodar a aplicação
+---
 
-Para rodar os projetos entre em cada pasta e siga as intruções.
+## 4. Núcleo Técnico
 
-Existe uma configuração para rodar todos os projetos em containers Docker, veja o branch **all-in-docker**.
+### Algoritmo de Matching
+O motor utiliza um algoritmo **FIFO (First-In-First-Out) Price-Time Priority** simplificado:
+- **Complexidade**: $O(N)$ no pior caso para busca de contraparte, onde $N$ é o tamanho do book do ativo.
+- **Concurrency Control**: Cada ativo é processado de forma isolada, garantindo integridade sem locks globais pesados.
 
-Entre em cada **README.md** dos projetos para rodar os projetos. A ordem de execução é:
+### Limitações Conhecidas
+- **Escalabilidade por Ativo**: Atualmente, o loop de processamento é único. Em escala real, o particionamento por Asset ID no Kafka permitiria escala horizontal do motor.
+- **Persistence Gap**: Ausência de snapshotting do estado do `Book` em Go.
 
-2. [Golang](./go/README.md)
-1. [Nest.js](./nestjs-api/README.md)
-3. [Next.js](./next-frontend/README.md)
+---
 
-## Links e material adicional
+## 5. Como Executar
 
-* Como montar o melhor ambiente Dev no Windows, Linux e Mac com WSL [https://www.youtube.com/watch?v=O33trWxqVC4](https://www.youtube.com/watch?v=O33trWxqVC4)
-* Instalação do Node.js [https://nodejs.org/](https://nodejs.org/)
-* Docker [https://www.docker.com/](https://www.docker.com/)
-* Tutorial do WSL + Docker [https://github.com/codeedu/wsl2-docker-quickstart]
-* Minhas configurações do VSCode [https://github.com/argentinaluiz/my-vscode-settings](https://github.com/argentinaluiz/my-vscode-settings)
+### Setup Mínimo (Docker)
+O sistema é totalmente dockerizado. Para subir o ambiente completo (Kafka, Mongo, Go, NestJS, Next.js):
 
-## Arquitetura do projeto
+```bash
+docker-compose up -d
+```
 
-![alt text](./arquitetura_projeto.png)
+### Ordem de Inicialização
+1. **Infra**: Kafka e MongoDB devem estar saudáveis.
+2. **Go Engine**: `cd go && go run cmd/trade/main.go`
+3. **NestJS API**: `cd nestjs-api && npm run start:dev`
+4. **Next.js UI**: `cd next-frontend && npm run dev`
+
+---
+
+## 6. Escalabilidade e Evolução
+
+### O que quebra primeiro em escala?
+- **O Consumidor do NestJS**: Processar milhares de transações de DB por segundo em um único processo NestJS será o primeiro gargalo.
+- **Kafka Partitions**: Sem o particionamento por Asset ID, o Motor Go não pode ser escalado horizontalmente sem gerar conflitos de matching.
+
+### Próximos Passos
+- Implementar **Snapshotting** do Order Book para recuperação rápida.
+- Adicionar **Dead Letter Queues (DLQ)** para mensagens malformadas.
+- Migrar para **Kafka Partitions** baseadas em Asset ID.
+
+---
+
+## 7. Status do Projeto
+- **Status**: Sistema Pronto para Produção (Arquitetura).
+- **Para quem é**: Engenheiros que precisam de uma base sólida para sistemas de alta performance e orientados a eventos.
+- **Para quem não é**: Projetos simples de CRUD que não exigem reatividade ou baixa latência.
